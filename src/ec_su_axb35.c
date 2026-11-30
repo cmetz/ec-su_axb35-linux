@@ -4,11 +4,14 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/fs.h>
+#include <linux/hwmon-sysfs.h>
+#include <linux/hwmon.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/platform_device.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
 #include <linux/workqueue.h>
@@ -23,6 +26,7 @@ struct ec_fan {
     u8             speed_reg_high;
     u8             speed_reg_low;
     u8             mode_reg;
+    u8             duty_reg; /* duty override: 0x80 | percent; 0x00 = the firmware's own control; 0 = none */
     u8             rampup_curve[6];
     u8             rampdown_curve[6];
     enum fan_mode  mode;
@@ -49,12 +53,14 @@ static struct ec_fan ec_fans[] = {
     { .name           = "fan1",
       .speed_reg_high = 0x35,
       .speed_reg_low  = 0x36,
+      .duty_reg       = 0x33,
       .mode_reg       = 0x21,
       .rampup_curve   = { 0, 60, 70, 83, 95, 97 },
       .rampdown_curve = { 0, 40, 50, 80, 94, 96 } },
     { .name           = "fan2",
       .speed_reg_high = 0x37,
       .speed_reg_low  = 0x38,
+      .duty_reg       = 0x34,
       .mode_reg       = 0x23,
       .rampup_curve   = { 0, 60, 70, 83, 95, 97 },
       .rampdown_curve = { 0, 40, 50, 80, 94, 96 } },
@@ -76,10 +82,186 @@ static struct ec_apu ec_apu = {
     .power_mode_reg = 0x31,
 };
 
+/*
+ * The duty override of fan1 and fan2. On some EC firmware (seen with BIOS 3.11) writes to the mode and level registers
+ * no longer move the fans, while this override does: 0x80 | percent takes the fan over, 0x00 hands it back to the
+ * firmware. Found in the board's DSDT by nathanmarlor/strix-halo-fan-control.
+ */
+static ssize_t fan_duty_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct ec_fan *fan = dev_get_drvdata(dev);
+    u8             val;
+
+    if (ec_read(fan->duty_reg, &val))
+        return -EIO;
+    if (!(val & 0x80))
+        return sprintf(buf, "auto\n");
+    return sprintf(buf, "%u\n", val & 0x7f);
+}
+
+/*
+ * Driver-held duty for fan1 and fan2, also exposed through hwmon (pwmX, pwmX_enable and
+ * pwmX_auto_pointN_*). The EC takes a held fan back after a while without changing the
+ * duty register, so the update worker writes the held duty again every second.
+ *
+ * pwmX_enable: 0 = full (max_duty), 1 = manual (pwmX), 2 = the firmware's own control
+ * (the default at load), 3 = the driver's curve on the EC temperature: pwmX_auto_point1..5
+ * _temp/_pwm, linear between points. Below point 1 the fan stays with the firmware, which
+ * may stop it; the driver takes it over at point 1 and hands it back
+ * pwmX_auto_point1_temp_hyst below it. Rising duty applies at once, falling duty by at
+ * most FAN_CURVE_STEP % per second. A stopped fan may not start at a low duty (on a
+ * Bosgame M5 one of two stayed at 0 rpm at 30 %), so a takeover starts at FAN_START_PCT %
+ * or more. A curve whose temperatures don't rise point by point holds max_duty.
+ */
+#define FAN_DUTY_MANUAL  0x80
+#define FAN_CURVE_POINTS 5
+#define FAN_CURVE_STEP   1
+#define FAN_START_PCT    50
+
+enum fan_pwm_mode { PWM_FULL = 0, PWM_MANUAL = 1, PWM_FIRMWARE = 2, PWM_CURVE = 3 };
+
+static unsigned int max_duty = 100;
+module_param(max_duty, uint, 0444);
+MODULE_PARM_DESC(max_duty, "Highest duty in % the driver sets (1-100, default 100). "
+                           "On a Bosgame M5 one CPU fan can't hold 100% when hot; 80 keeps both at full rpm");
+
+struct fan_ctl {
+    enum fan_pwm_mode mode;
+    u8                held;   /* duty held now in %, 0 = the firmware's control */
+    u8                manual; /* duty for PWM_MANUAL in % */
+    u8                temp[FAN_CURVE_POINTS]; /* °C */
+    u8                pct[FAN_CURVE_POINTS];
+    u8                hyst; /* °C */
+};
+
+/* fan_ctls[i] drives ec_fans[i]; only fan1 and fan2 have a duty register. */
+static struct fan_ctl fan_ctls[2] = {
+    [0 ... 1] = { .mode   = PWM_FIRMWARE,
+                  .manual = 100,
+                  .temp   = { 50, 60, 70, 75, 85 },
+                  .pct    = { 30, 45, 65, 80, 100 },
+                  .hyst   = 5 },
+};
+static DEFINE_MUTEX(fan_ctl_lock);
+
+static u8 fan_cap(unsigned int pct)
+{
+    return min_t(unsigned int, pct, max_duty);
+}
+
+/* Hold pct on fan i, or hand it back to the firmware with 0. Call with fan_ctl_lock held. */
+static int fan_ctl_hold(int i, u8 pct)
+{
+    fan_ctls[i].held = pct;
+    return ec_write(ec_fans[i].duty_reg, pct ? FAN_DUTY_MANUAL | pct : 0x00);
+}
+
+static int fan_ctl_set_mode(int i, enum fan_pwm_mode mode)
+{
+    int ret = 0;
+
+    mutex_lock(&fan_ctl_lock);
+    fan_ctls[i].mode = mode;
+    switch (mode) {
+    case PWM_FULL:
+        ret = fan_ctl_hold(i, fan_cap(100));
+        break;
+    case PWM_MANUAL:
+        ret = fan_ctl_hold(i, fan_cap(fan_ctls[i].manual));
+        break;
+    case PWM_FIRMWARE:
+        ret = fan_ctl_hold(i, 0);
+        break;
+    case PWM_CURVE: /* the worker applies it within a second */
+        break;
+    }
+    mutex_unlock(&fan_ctl_lock);
+    return ret;
+}
+
+/* Duty the curve asks for at temp; 0 = leave the fan with (or hand it back to) the firmware. */
+static u8 fan_curve_pct(const struct fan_ctl *c, u8 temp)
+{
+    int i;
+
+    for (i = 1; i < FAN_CURVE_POINTS; i++)
+        if (c->temp[i] <= c->temp[i - 1])
+            return 100;
+    if (temp < c->temp[0])
+        return (c->held && temp + c->hyst > c->temp[0]) ? c->pct[0] : 0;
+    for (i = 1; i < FAN_CURVE_POINTS; i++)
+        if (temp < c->temp[i])
+            return c->pct[i - 1] + (c->pct[i] - c->pct[i - 1]) * (temp - c->temp[i - 1]) /
+                                       (c->temp[i] - c->temp[i - 1]);
+    return c->pct[FAN_CURVE_POINTS - 1];
+}
+
+/* Called by the update worker every second. */
+static void fan_ctl_update(u8 temp, bool temp_ok)
+{
+    int i;
+
+    mutex_lock(&fan_ctl_lock);
+    for (i = 0; i < ARRAY_SIZE(fan_ctls); i++) {
+        struct fan_ctl *c      = &fan_ctls[i];
+        u8              target = 0;
+
+        switch (c->mode) {
+        case PWM_FULL:
+            target = fan_cap(100);
+            break;
+        case PWM_MANUAL:
+            target = fan_cap(c->manual);
+            break;
+        case PWM_FIRMWARE:
+            break;
+        case PWM_CURVE:
+            if (!temp_ok) {
+                target = c->held; /* keep what we have; the firmware keeps a fan it has */
+                break;
+            }
+            target = fan_cap(fan_curve_pct(c, temp));
+            if (target && !c->held)
+                target = max(target, fan_cap(FAN_START_PCT));
+            else if (target && target + FAN_CURVE_STEP < c->held)
+                target = c->held - FAN_CURVE_STEP;
+            break;
+        }
+        if (target || c->held)
+            fan_ctl_hold(i, target);
+    }
+    mutex_unlock(&fan_ctl_lock);
+}
+
+static ssize_t fan_duty_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    struct ec_fan *fan = dev_get_drvdata(dev);
+    int            i   = fan - ec_fans;
+    u8             pct;
+
+    if (sysfs_streq(buf, "auto"))
+        return fan_ctl_set_mode(i, PWM_FIRMWARE) ? -EIO : count;
+    /* 1-100: a held 0 % would stop the fan, and 0 means "the firmware's" to the worker */
+    if (kstrtou8(buf, 10, &pct) || pct < 1 || pct > 100)
+        return -EINVAL;
+    mutex_lock(&fan_ctl_lock);
+    fan_ctls[i].manual = pct;
+    mutex_unlock(&fan_ctl_lock);
+    return fan_ctl_set_mode(i, PWM_MANUAL) ? -EIO : count;
+}
+
+static struct device_attribute dev_attr_fan_duty = __ATTR(duty, 0644, fan_duty_show, fan_duty_store);
+
+static u16 fan_read_rpm(struct ec_fan *fan);
+
 static ssize_t fan_rpm_show(struct device *dev, struct device_attribute *attr,
                             char *buf)
 {
-    struct ec_fan *fan = dev_get_drvdata(dev);
+    return sprintf(buf, "%u\n", fan_read_rpm(dev_get_drvdata(dev)));
+}
+
+static u16 fan_read_rpm(struct ec_fan *fan)
+{
     u8             hi;
     // TODO: handle error
     ec_read(fan->speed_reg_high, &hi);
@@ -90,7 +272,7 @@ static ssize_t fan_rpm_show(struct device *dev, struct device_attribute *attr,
     // wired fan3 behavior, displaying 8000 before turning to 0
     if (strcmp(fan->name, "fan3") == 0 && rpm == 8000)
         rpm = 0;
-    return sprintf(buf, "%u\n", rpm);
+    return rpm;
 }
 
 static struct device_attribute dev_attr_fan_rpm =
@@ -494,10 +676,9 @@ static struct delayed_work ec_update_work;
 
 static void ec_update_worker(struct work_struct *work)
 {
-    u8 temp;
-    // TODO: handle error
-    ec_read(ec_temp.reg, &temp);
-    int i;
+    u8   temp    = 0;
+    bool temp_ok = ec_read(ec_temp.reg, &temp) == 0;
+    int  i;
 
     // Update min/max
     if (ec_temp.temp_min == 0 || temp < ec_temp.temp_min)
@@ -519,10 +700,207 @@ static void ec_update_worker(struct work_struct *work)
         }
     }
 
+    fan_ctl_update(temp, temp_ok);
+
     // Requeue the work
     schedule_delayed_work(&ec_update_work,
                           msecs_to_jiffies(1000)); // every 1 sec
 }
+
+/* hwmon interface: temp1 (EC), fan1-3, pwm1-2 with pwmX_enable and a 5-point curve */
+static struct platform_device *ec_pdev;
+static struct device          *ec_hwmon;
+
+static const char *const ec_fan_labels[] = { "CPU fan 1", "CPU fan 2", "System fan" };
+
+static umode_t ec_hwmon_is_visible(const void *data, enum hwmon_sensor_types type, u32 attr, int channel)
+{
+    switch (type) {
+    case hwmon_temp:
+    case hwmon_fan:
+        return 0444;
+    case hwmon_pwm:
+        return 0644;
+    default:
+        return 0;
+    }
+}
+
+static int ec_hwmon_read(struct device *dev, enum hwmon_sensor_types type, u32 attr, int channel, long *val)
+{
+    u8 v;
+
+    switch (type) {
+    case hwmon_temp:
+        if (ec_read(ec_temp.reg, &v))
+            return -EIO;
+        *val = v * 1000L;
+        return 0;
+    case hwmon_fan:
+        *val = fan_read_rpm(&ec_fans[channel]);
+        return 0;
+    case hwmon_pwm:
+        mutex_lock(&fan_ctl_lock);
+        if (attr == hwmon_pwm_enable)
+            *val = fan_ctls[channel].mode;
+        else /* 0 while the firmware has the fan: its duty isn't readable */
+            *val = DIV_ROUND_CLOSEST(fan_ctls[channel].held * 255, 100);
+        mutex_unlock(&fan_ctl_lock);
+        return 0;
+    default:
+        return -EOPNOTSUPP;
+    }
+}
+
+static int ec_hwmon_read_string(struct device *dev, enum hwmon_sensor_types type, u32 attr, int channel,
+                                const char **str)
+{
+    if (type == hwmon_temp)
+        *str = "EC";
+    else if (type == hwmon_fan)
+        *str = ec_fan_labels[channel];
+    else
+        return -EOPNOTSUPP;
+    return 0;
+}
+
+static int ec_hwmon_write(struct device *dev, enum hwmon_sensor_types type, u32 attr, int channel, long val)
+{
+    unsigned int pct;
+
+    if (type != hwmon_pwm)
+        return -EOPNOTSUPP;
+    if (attr == hwmon_pwm_enable) {
+        if (val < PWM_FULL || val > PWM_CURVE)
+            return -EINVAL;
+        return fan_ctl_set_mode(channel, val) ? -EIO : 0;
+    }
+    /* pwmX: stored as the manual duty, applied when pwmX_enable is 1 */
+    if (val < 0 || val > 255)
+        return -EINVAL;
+    pct = DIV_ROUND_CLOSEST(val * 100, 255);
+    if (!pct) /* a held 0 % would stop the fan */
+        return -EINVAL;
+    mutex_lock(&fan_ctl_lock);
+    fan_ctls[channel].manual = pct;
+    if (fan_ctls[channel].mode == PWM_MANUAL)
+        fan_ctl_hold(channel, fan_cap(pct));
+    mutex_unlock(&fan_ctl_lock);
+    return 0;
+}
+
+static const struct hwmon_ops ec_hwmon_ops = {
+    .is_visible  = ec_hwmon_is_visible,
+    .read        = ec_hwmon_read,
+    .read_string = ec_hwmon_read_string,
+    .write       = ec_hwmon_write,
+};
+
+static const struct hwmon_channel_info *const ec_hwmon_info[] = {
+    HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT | HWMON_T_LABEL),
+    HWMON_CHANNEL_INFO(fan, HWMON_F_INPUT | HWMON_F_LABEL, HWMON_F_INPUT | HWMON_F_LABEL,
+                       HWMON_F_INPUT | HWMON_F_LABEL),
+    HWMON_CHANNEL_INFO(pwm, HWMON_PWM_INPUT | HWMON_PWM_ENABLE, HWMON_PWM_INPUT | HWMON_PWM_ENABLE),
+    NULL
+};
+
+static const struct hwmon_chip_info ec_hwmon_chip = {
+    .ops  = &ec_hwmon_ops,
+    .info = ec_hwmon_info,
+};
+
+/* pwmX_auto_pointN_temp (m°C) / _pwm (0-255), pwmX_auto_point1_temp_hyst (m°C) */
+static ssize_t curve_temp_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct sensor_device_attribute_2 *sa = to_sensor_dev_attr_2(attr);
+
+    return sprintf(buf, "%d\n", fan_ctls[sa->nr].temp[sa->index] * 1000);
+}
+
+static ssize_t curve_temp_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    struct sensor_device_attribute_2 *sa = to_sensor_dev_attr_2(attr);
+    long                              val;
+
+    if (kstrtol(buf, 10, &val) || val < 0 || val > 105000)
+        return -EINVAL;
+    mutex_lock(&fan_ctl_lock);
+    fan_ctls[sa->nr].temp[sa->index] = DIV_ROUND_CLOSEST(val, 1000);
+    mutex_unlock(&fan_ctl_lock);
+    return count;
+}
+
+static ssize_t curve_pwm_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct sensor_device_attribute_2 *sa = to_sensor_dev_attr_2(attr);
+
+    return sprintf(buf, "%d\n", DIV_ROUND_CLOSEST(fan_ctls[sa->nr].pct[sa->index] * 255, 100));
+}
+
+static ssize_t curve_pwm_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    struct sensor_device_attribute_2 *sa = to_sensor_dev_attr_2(attr);
+    unsigned long                     val;
+    unsigned int                      pct;
+
+    if (kstrtoul(buf, 10, &val) || val > 255)
+        return -EINVAL;
+    pct = DIV_ROUND_CLOSEST(val * 100, 255);
+    if (!pct) /* a held 0 % would stop the fan; start the curve higher instead */
+        return -EINVAL;
+    mutex_lock(&fan_ctl_lock);
+    fan_ctls[sa->nr].pct[sa->index] = pct;
+    mutex_unlock(&fan_ctl_lock);
+    return count;
+}
+
+static ssize_t curve_hyst_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    return sprintf(buf, "%d\n", fan_ctls[to_sensor_dev_attr(attr)->index].hyst * 1000);
+}
+
+static ssize_t curve_hyst_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    long val;
+
+    if (kstrtol(buf, 10, &val) || val < 0 || val > 20000)
+        return -EINVAL;
+    mutex_lock(&fan_ctl_lock);
+    fan_ctls[to_sensor_dev_attr(attr)->index].hyst = DIV_ROUND_CLOSEST(val, 1000);
+    mutex_unlock(&fan_ctl_lock);
+    return count;
+}
+
+#define CURVE_POINT_ATTRS(f, p)                                                         \
+    static SENSOR_DEVICE_ATTR_2_RW(pwm##f##_auto_point##p##_temp, curve_temp, f - 1, p - 1); \
+    static SENSOR_DEVICE_ATTR_2_RW(pwm##f##_auto_point##p##_pwm, curve_pwm, f - 1, p - 1)
+
+CURVE_POINT_ATTRS(1, 1);
+CURVE_POINT_ATTRS(1, 2);
+CURVE_POINT_ATTRS(1, 3);
+CURVE_POINT_ATTRS(1, 4);
+CURVE_POINT_ATTRS(1, 5);
+CURVE_POINT_ATTRS(2, 1);
+CURVE_POINT_ATTRS(2, 2);
+CURVE_POINT_ATTRS(2, 3);
+CURVE_POINT_ATTRS(2, 4);
+CURVE_POINT_ATTRS(2, 5);
+static SENSOR_DEVICE_ATTR_RW(pwm1_auto_point1_temp_hyst, curve_hyst, 0);
+static SENSOR_DEVICE_ATTR_RW(pwm2_auto_point1_temp_hyst, curve_hyst, 1);
+
+#define CURVE_POINT_ATTR_PTRS(f, p)                                   \
+    &sensor_dev_attr_pwm##f##_auto_point##p##_temp.dev_attr.attr,      \
+        &sensor_dev_attr_pwm##f##_auto_point##p##_pwm.dev_attr.attr
+
+static struct attribute *ec_hwmon_curve_attrs[] = {
+    CURVE_POINT_ATTR_PTRS(1, 1), CURVE_POINT_ATTR_PTRS(1, 2), CURVE_POINT_ATTR_PTRS(1, 3),
+    CURVE_POINT_ATTR_PTRS(1, 4), CURVE_POINT_ATTR_PTRS(1, 5), CURVE_POINT_ATTR_PTRS(2, 1),
+    CURVE_POINT_ATTR_PTRS(2, 2), CURVE_POINT_ATTR_PTRS(2, 3), CURVE_POINT_ATTR_PTRS(2, 4),
+    CURVE_POINT_ATTR_PTRS(2, 5), &sensor_dev_attr_pwm1_auto_point1_temp_hyst.dev_attr.attr,
+    &sensor_dev_attr_pwm2_auto_point1_temp_hyst.dev_attr.attr,
+    NULL
+};
+ATTRIBUTE_GROUPS(ec_hwmon_curve);
 
 static dev_t         ec_su_axb35_dev;
 static struct class *ec_class;
@@ -564,6 +942,8 @@ static int __init ec_su_axb35_init(void)
         device_create_file(fan->dev, &dev_attr_fan_level);
         device_create_file(fan->dev, &dev_attr_fan_rampup_curve);
         device_create_file(fan->dev, &dev_attr_fan_rampdown_curve);
+        if (fan->duty_reg)
+            device_create_file(fan->dev, &dev_attr_fan_duty);
         update_fan_mode(fan);
     }
 
@@ -585,6 +965,23 @@ static int __init ec_su_axb35_init(void)
         device_create_file(ec_apu.dev, &dev_attr_apu_power_mode);
     }
 
+    if (max_duty < 1 || max_duty > 100) {
+        pr_warn("ec_su_axb35: max_duty %u out of range, using 100\n", max_duty);
+        max_duty = 100;
+    }
+    ec_pdev = platform_device_register_simple("ec_su_axb35", PLATFORM_DEVID_NONE, NULL, 0);
+    if (IS_ERR(ec_pdev)) {
+        pr_warn("ec_su_axb35: no platform device, so no hwmon interface\n");
+        ec_pdev = NULL;
+    } else {
+        ec_hwmon = hwmon_device_register_with_info(&ec_pdev->dev, "ec_su_axb35", NULL, &ec_hwmon_chip,
+                                                   ec_hwmon_curve_groups);
+        if (IS_ERR(ec_hwmon)) {
+            pr_warn("ec_su_axb35: hwmon registration failed (%ld)\n", PTR_ERR(ec_hwmon));
+            ec_hwmon = NULL;
+        }
+    }
+
     INIT_DELAYED_WORK(&ec_update_work, ec_update_worker);
     schedule_delayed_work(&ec_update_work, msecs_to_jiffies(1000));
 
@@ -596,12 +993,21 @@ static void __exit ec_su_axb35_exit(void)
 {
     int i;
 
+    /* Stop the worker first, so it can't write a held duty back after the hand-back below */
+    cancel_delayed_work_sync(&ec_update_work);
+    if (ec_hwmon)
+        hwmon_device_unregister(ec_hwmon);
+    if (ec_pdev)
+        platform_device_unregister(ec_pdev);
+
     /* Reset all fans to AUTO mode before unloading */
     for (i = 0; i < ARRAY_SIZE(ec_fans); i++) {
         struct ec_fan *fan = &ec_fans[i];
         u8 val;
 
         fan->mode = AUTO;
+        if (fan->duty_reg)
+            ec_write(fan->duty_reg, 0x00); /* hand a duty override back to the firmware */
 
         switch (fan->mode_reg) {
         case 0x21: // Fan 1
@@ -627,6 +1033,8 @@ static void __exit ec_su_axb35_exit(void)
             device_remove_file(ec_fans[i].dev, &dev_attr_fan_level);
             device_remove_file(ec_fans[i].dev, &dev_attr_fan_rampup_curve);
             device_remove_file(ec_fans[i].dev, &dev_attr_fan_rampdown_curve);
+            if (ec_fans[i].duty_reg)
+                device_remove_file(ec_fans[i].dev, &dev_attr_fan_duty);
             device_destroy(ec_class, MKDEV(MAJOR(ec_su_axb35_dev), i));
         }
     }
@@ -644,8 +1052,6 @@ static void __exit ec_su_axb35_exit(void)
         device_destroy(ec_class,
                        MKDEV(MAJOR(ec_su_axb35_dev), ARRAY_SIZE(ec_fans) + 1));
     }
-
-    cancel_delayed_work_sync(&ec_update_work);
 
     class_destroy(ec_class);
     unregister_chrdev_region(ec_su_axb35_dev, ARRAY_SIZE(ec_fans) + 2);
