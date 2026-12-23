@@ -9,6 +9,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/namei.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
@@ -48,6 +49,8 @@ struct ec_apu {
 };
 
 static struct class *ec_class;
+static struct path   hwmon_root;
+static bool          hwmon_root_valid;
 
 static struct ec_fan ec_fans[] = {
     { .name           = "fan1",
@@ -93,7 +96,10 @@ static int read_sysfs_text(const char *path, char *buf, size_t size)
     if (size < 2)
         return -EINVAL;
 
-    filp = filp_open(path, O_RDONLY, 0);
+    if (!hwmon_root_valid)
+        return -ENODEV;
+
+    filp = file_open_root(&hwmon_root, path, O_RDONLY, 0);
     if (IS_ERR(filp))
         return PTR_ERR(filp);
 
@@ -130,7 +136,7 @@ static int read_nvme_max_temp(void)
     bool found     = false;
 
     for (hwmon = 0; hwmon < NVME_MAX_HWMON; hwmon++) {
-        snprintf(path, sizeof(path), "/sys/class/hwmon/hwmon%d/name", hwmon);
+        snprintf(path, sizeof(path), "hwmon%d/name", hwmon);
         if (read_sysfs_text(path, name, sizeof(name)))
             continue;
         if (strcmp(strim(name), "nvme") != 0)
@@ -139,8 +145,8 @@ static int read_nvme_max_temp(void)
         for (sensor = 1; sensor <= NVME_MAX_SENSORS; sensor++) {
             int milli;
 
-            snprintf(path, sizeof(path),
-                     "/sys/class/hwmon/hwmon%d/temp%d_input", hwmon, sensor);
+            snprintf(path, sizeof(path), "hwmon%d/temp%d_input", hwmon,
+                     sensor);
             if (read_sysfs_int(path, &milli))
                 continue;
 
@@ -688,6 +694,13 @@ static int __init ec_su_axb35_init(void)
         device_create_file(ec_apu.dev, &dev_attr_apu_power_mode);
     }
 
+    ret = kern_path("/sys/class/hwmon", LOOKUP_FOLLOW, &hwmon_root);
+    if (ret == 0) {
+        hwmon_root_valid = true;
+    } else {
+        pr_warn("ec_su_axb35: failed to resolve /sys/class/hwmon: %d\n", ret);
+    }
+
     INIT_DELAYED_WORK(&ec_update_work, ec_update_worker);
     schedule_delayed_work(&ec_update_work, msecs_to_jiffies(1000));
 
@@ -750,6 +763,11 @@ static void __exit ec_su_axb35_exit(void)
     }
 
     cancel_delayed_work_sync(&ec_update_work);
+
+    if (hwmon_root_valid) {
+        path_put(&hwmon_root);
+        hwmon_root_valid = false;
+    }
 
     class_destroy(ec_class);
     unregister_chrdev_region(ec_su_axb35_dev, ARRAY_SIZE(ec_fans) + 2);
