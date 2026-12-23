@@ -14,6 +14,8 @@
 #include <linux/version.h>
 #include <linux/workqueue.h>
 
+#define EC_SU_AXB35_VERSION "0.2"
+
 extern int ec_read(u8 addr, u8 *val);
 extern int ec_write(u8 addr, u8 val);
 
@@ -689,7 +691,8 @@ static int __init ec_su_axb35_init(void)
     INIT_DELAYED_WORK(&ec_update_work, ec_update_worker);
     schedule_delayed_work(&ec_update_work, msecs_to_jiffies(1000));
 
-    pr_info("ec_su_axb35: Sixunited AXB35-02 EC driver loaded\n");
+    pr_info("ec_su_axb35: Sixunited AXB35-02 EC driver version %s loaded\n",
+            EC_SU_AXB35_VERSION);
     return 0;
 }
 
@@ -757,5 +760,6 @@ module_init(ec_su_axb35_init);
 module_exit(ec_su_axb35_exit);
 
 MODULE_LICENSE("GPL");
+MODULE_VERSION(EC_SU_AXB35_VERSION);
 MODULE_AUTHOR("loom@mopper.de");
 MODULE_DESCRIPTION("Sixunited AXB35-02 Embedded Controller driver");
