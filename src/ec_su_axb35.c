@@ -1,6 +1,7 @@
 // ec_su_axb35.c
 
 #include <linux/acpi.h>
+#include <linux/cred.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/fs.h>
@@ -49,8 +50,8 @@ struct ec_apu {
 };
 
 static struct class *ec_class;
-static struct path   hwmon_root;
-static bool          hwmon_root_valid;
+static struct path   sysfs_root;
+static bool          sysfs_root_valid;
 
 static struct ec_fan ec_fans[] = {
     { .name           = "fan1",
@@ -89,17 +90,25 @@ static struct ec_apu ec_apu = {
 
 static int read_sysfs_text(const char *path, char *buf, size_t size)
 {
+    struct path lookup;
     struct file *filp;
     loff_t       pos = 0;
     ssize_t      n;
+    int          ret;
 
     if (size < 2)
         return -EINVAL;
 
-    if (!hwmon_root_valid)
+    if (!sysfs_root_valid)
         return -ENODEV;
 
-    filp = file_open_root(&hwmon_root, path, O_RDONLY, 0);
+    ret = vfs_path_lookup(sysfs_root.dentry, sysfs_root.mnt, path, 0,
+                          &lookup);
+    if (ret)
+        return ret;
+
+    filp = dentry_open(&lookup, O_RDONLY, current_cred());
+    path_put(&lookup);
     if (IS_ERR(filp))
         return PTR_ERR(filp);
 
@@ -136,7 +145,7 @@ static int read_nvme_max_temp(void)
     bool found     = false;
 
     for (hwmon = 0; hwmon < NVME_MAX_HWMON; hwmon++) {
-        snprintf(path, sizeof(path), "hwmon%d/name", hwmon);
+        snprintf(path, sizeof(path), "class/hwmon/hwmon%d/name", hwmon);
         if (read_sysfs_text(path, name, sizeof(name)))
             continue;
         if (strcmp(strim(name), "nvme") != 0)
@@ -145,8 +154,8 @@ static int read_nvme_max_temp(void)
         for (sensor = 1; sensor <= NVME_MAX_SENSORS; sensor++) {
             int milli;
 
-            snprintf(path, sizeof(path), "hwmon%d/temp%d_input", hwmon,
-                     sensor);
+            snprintf(path, sizeof(path),
+                     "class/hwmon/hwmon%d/temp%d_input", hwmon, sensor);
             if (read_sysfs_int(path, &milli))
                 continue;
 
@@ -694,11 +703,11 @@ static int __init ec_su_axb35_init(void)
         device_create_file(ec_apu.dev, &dev_attr_apu_power_mode);
     }
 
-    ret = kern_path("/sys/class/hwmon", LOOKUP_FOLLOW, &hwmon_root);
+    ret = kern_path("/sys", LOOKUP_FOLLOW, &sysfs_root);
     if (ret == 0) {
-        hwmon_root_valid = true;
+        sysfs_root_valid = true;
     } else {
-        pr_warn("ec_su_axb35: failed to resolve /sys/class/hwmon: %d\n", ret);
+        pr_warn("ec_su_axb35: failed to resolve /sys: %d\n", ret);
     }
 
     INIT_DELAYED_WORK(&ec_update_work, ec_update_worker);
@@ -764,9 +773,9 @@ static void __exit ec_su_axb35_exit(void)
 
     cancel_delayed_work_sync(&ec_update_work);
 
-    if (hwmon_root_valid) {
-        path_put(&hwmon_root);
-        hwmon_root_valid = false;
+    if (sysfs_root_valid) {
+        path_put(&sysfs_root);
+        sysfs_root_valid = false;
     }
 
     class_destroy(ec_class);
