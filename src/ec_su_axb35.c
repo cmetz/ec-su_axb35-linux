@@ -1,6 +1,7 @@
 // ec_su_axb35.c
 
 #include <linux/acpi.h>
+#include <linux/cred.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/fs.h>
@@ -9,9 +10,13 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/namei.h>
+#include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
 #include <linux/workqueue.h>
+
+#define EC_SU_AXB35_VERSION "0.2"
 
 extern int ec_read(u8 addr, u8 *val);
 extern int ec_write(u8 addr, u8 val);
@@ -26,6 +31,7 @@ struct ec_fan {
     u8             rampup_curve[6];
     u8             rampdown_curve[6];
     enum fan_mode  mode;
+    bool           use_nvme_temp;
     struct device *dev;
 };
 
@@ -44,6 +50,8 @@ struct ec_apu {
 };
 
 static struct class *ec_class;
+static struct path   sysfs_root;
+static bool          sysfs_root_valid;
 
 static struct ec_fan ec_fans[] = {
     { .name           = "fan1",
@@ -51,7 +59,8 @@ static struct ec_fan ec_fans[] = {
       .speed_reg_low  = 0x36,
       .mode_reg       = 0x21,
       .rampup_curve   = { 0, 60, 70, 83, 95, 97 },
-      .rampdown_curve = { 0, 40, 50, 80, 94, 96 } },
+      .rampdown_curve = { 0, 40, 50, 80, 94, 96 },
+      .use_nvme_temp  = true },
     { .name           = "fan2",
       .speed_reg_high = 0x37,
       .speed_reg_low  = 0x38,
@@ -75,6 +84,101 @@ static struct ec_apu ec_apu = {
     .name           = "apu",
     .power_mode_reg = 0x31,
 };
+
+#define NVME_MAX_HWMON   64
+#define NVME_MAX_SENSORS 16
+
+static int read_sysfs_text(const char *path, char *buf, size_t size)
+{
+    struct path lookup;
+    struct file *filp;
+    loff_t       pos = 0;
+    ssize_t      n;
+    int          ret;
+
+    if (size < 2)
+        return -EINVAL;
+
+    if (!sysfs_root_valid)
+        return -ENODEV;
+
+    ret = vfs_path_lookup(sysfs_root.dentry, sysfs_root.mnt, path, 0,
+                          &lookup);
+    if (ret)
+        return ret;
+
+    filp = dentry_open(&lookup, O_RDONLY, current_cred());
+    path_put(&lookup);
+    if (IS_ERR(filp))
+        return PTR_ERR(filp);
+
+    n = kernel_read(filp, buf, size - 1, &pos);
+    filp_close(filp, NULL);
+
+    if (n < 0)
+        return n;
+
+    buf[n] = '\0';
+    return 0;
+}
+
+static int read_sysfs_int(const char *path, int *val)
+{
+    char buf[32];
+    int  ret;
+
+    ret = read_sysfs_text(path, buf, sizeof(buf));
+    if (ret)
+        return ret;
+
+    return kstrtoint(strim(buf), 10, val);
+}
+
+/* Returns the highest NVMe temperature in degrees C, or a negative errno. */
+static int read_nvme_max_temp(void)
+{
+    char path[128];
+    char name[32];
+    int  hwmon;
+    int  sensor;
+    int  max_milli = 0;
+    bool found     = false;
+
+    for (hwmon = 0; hwmon < NVME_MAX_HWMON; hwmon++) {
+        snprintf(path, sizeof(path), "class/hwmon/hwmon%d/name", hwmon);
+        if (read_sysfs_text(path, name, sizeof(name)))
+            continue;
+        if (strcmp(strim(name), "nvme") != 0)
+            continue;
+
+        for (sensor = 1; sensor <= NVME_MAX_SENSORS; sensor++) {
+            int milli;
+
+            snprintf(path, sizeof(path),
+                     "class/hwmon/hwmon%d/temp%d_input", hwmon, sensor);
+            if (read_sysfs_int(path, &milli))
+                continue;
+
+            if (!found || milli > max_milli) {
+                max_milli = milli;
+                found     = true;
+            }
+        }
+    }
+
+    if (!found)
+        return -ENODEV;
+
+    return (max_milli + 500) / 1000;
+}
+
+static u8 fan_effective_temp(struct ec_fan *fan, u8 cpu_temp, int nvme_temp)
+{
+    if (fan->use_nvme_temp && nvme_temp > cpu_temp)
+        return nvme_temp > 255 ? 255 : nvme_temp;
+
+    return cpu_temp;
+}
 
 static ssize_t fan_rpm_show(struct device *dev, struct device_attribute *attr,
                             char *buf)
@@ -297,7 +401,10 @@ static ssize_t fan_mode_store(struct device *dev, struct device_attribute *attr,
         if (ec_read(ec_temp.reg, &temp) == 0) {
             u8 initial_level = 0;
             int i;
-            
+
+            if (fan->use_nvme_temp)
+                temp = fan_effective_temp(fan, temp, read_nvme_max_temp());
+
             // Find the appropriate level based on current temperature
             // Use rampup curve for initial positioning to be more responsive
             for (i = 5; i > 0; i--) {
@@ -306,7 +413,7 @@ static ssize_t fan_mode_store(struct device *dev, struct device_attribute *attr,
                     break;
                 }
             }
-            
+
             write_fan_level(fan, initial_level);
         }
     }
@@ -494,10 +601,12 @@ static struct delayed_work ec_update_work;
 
 static void ec_update_worker(struct work_struct *work)
 {
-    u8 temp;
+    u8  temp;
+    int nvme_temp = -ENODEV;
+    int i;
+
     // TODO: handle error
     ec_read(ec_temp.reg, &temp);
-    int i;
 
     // Update min/max
     if (ec_temp.temp_min == 0 || temp < ec_temp.temp_min)
@@ -506,15 +615,24 @@ static void ec_update_worker(struct work_struct *work)
     if (temp > ec_temp.temp_max)
         ec_temp.temp_max = temp;
 
+    for (i = 0; i < ARRAY_SIZE(ec_fans); i++) {
+        if (ec_fans[i].mode == CURVE && ec_fans[i].use_nvme_temp) {
+            nvme_temp = read_nvme_max_temp();
+            break;
+        }
+    }
+
     // update fan level if curve mode is active
     for (i = 0; i < ARRAY_SIZE(ec_fans); i++) {
         struct ec_fan *fan = &ec_fans[i];
 
         if (fan->mode == CURVE) {
-            u8 level = read_fan_level(fan);
-            if (level < 5 && temp >= fan->rampup_curve[level + 1]) {
+            u8 fan_temp = fan_effective_temp(fan, temp, nvme_temp);
+            u8 level    = read_fan_level(fan);
+
+            if (level < 5 && fan_temp >= fan->rampup_curve[level + 1]) {
                 write_fan_level(fan, level + 1);
-            } else if (level > 0 && temp <= fan->rampdown_curve[level])
+            } else if (level > 0 && fan_temp <= fan->rampdown_curve[level])
                 write_fan_level(fan, level - 1);
         }
     }
@@ -585,10 +703,18 @@ static int __init ec_su_axb35_init(void)
         device_create_file(ec_apu.dev, &dev_attr_apu_power_mode);
     }
 
+    ret = kern_path("/sys", LOOKUP_FOLLOW, &sysfs_root);
+    if (ret == 0) {
+        sysfs_root_valid = true;
+    } else {
+        pr_warn("ec_su_axb35: failed to resolve /sys: %d\n", ret);
+    }
+
     INIT_DELAYED_WORK(&ec_update_work, ec_update_worker);
     schedule_delayed_work(&ec_update_work, msecs_to_jiffies(1000));
 
-    pr_info("ec_su_axb35: Sixunited AXB35-02 EC driver loaded\n");
+    pr_info("ec_su_axb35: Sixunited AXB35-02 EC driver version %s loaded\n",
+            EC_SU_AXB35_VERSION);
     return 0;
 }
 
@@ -647,6 +773,11 @@ static void __exit ec_su_axb35_exit(void)
 
     cancel_delayed_work_sync(&ec_update_work);
 
+    if (sysfs_root_valid) {
+        path_put(&sysfs_root);
+        sysfs_root_valid = false;
+    }
+
     class_destroy(ec_class);
     unregister_chrdev_region(ec_su_axb35_dev, ARRAY_SIZE(ec_fans) + 2);
     pr_info("ec_su_axb35: Module unloaded\n");
@@ -656,5 +787,6 @@ module_init(ec_su_axb35_init);
 module_exit(ec_su_axb35_exit);
 
 MODULE_LICENSE("GPL");
+MODULE_VERSION(EC_SU_AXB35_VERSION);
 MODULE_AUTHOR("loom@mopper.de");
 MODULE_DESCRIPTION("Sixunited AXB35-02 Embedded Controller driver");
